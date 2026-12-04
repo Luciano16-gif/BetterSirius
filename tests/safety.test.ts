@@ -32,6 +32,8 @@ describe("runtime scope", () => {
   });
 
   it("contains no network or form-submission primitives in extension source", async () => {
+    const tabStorage = /\bsessionStorage\b/;
+    const tabStorageModule = resolve("src/ui/saved-location.ts");
     const forbidden = [
       /\bfetch\s*\(/,
       /\bXMLHttpRequest\b/,
@@ -41,7 +43,7 @@ describe("runtime scope", () => {
       /\.submit\s*\(/,
       /\bchrome\.runtime\b/,
       /\blocalStorage\b/,
-      /\bsessionStorage\b/,
+      tabStorage,
       /\bindexedDB\b/,
       /\bconsole\.(?:log|info|debug|warn|error)\b/,
       /\.value\b/,
@@ -51,7 +53,10 @@ describe("runtime scope", () => {
 
     for (const file of sourceFiles) {
       const source = await readFile(file, "utf8");
-      for (const pattern of forbidden) expect(source, `${file} contains ${pattern}`).not.toMatch(pattern);
+      for (const pattern of forbidden) {
+        if (pattern === tabStorage && resolve(file) === tabStorageModule) continue;
+        expect(source, `${file} contains ${pattern}`).not.toMatch(pattern);
+      }
     }
   });
 });

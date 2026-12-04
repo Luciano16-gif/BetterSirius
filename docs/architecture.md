@@ -34,7 +34,7 @@ Unknown or ambiguous state
 - `src/ui`: renders the responsive shell in Shadow DOM without unmounting or rewriting SAP.
 - `src/safety`: enforces the exact observed Sirius portal host and portal path at runtime. Passive frame readers also run on the observed SAP application host and the exact Pronto Pago statement path on `gapi2.unimet.edu.ve`; they cannot mount the shell or navigate.
 
-The application fingerprint model retains only a small application enum, screen-state enum, and confidence value. The academic-process model emits only fixed catalog constants plus a presence boolean. History and academic-offer models temporarily retain normalized visible cells required by the UI. No model retains a full URL, hidden field, session identifier, or SAP transport state, and nothing is persisted.
+The application fingerprint model retains only a small application enum, screen-state enum, and confidence value. The academic-process model emits only fixed catalog constants plus a presence boolean. History and academic-offer models temporarily retain normalized visible cells required by the UI. No model retains a full URL, hidden field, session identifier, or SAP transport state. The only persisted value is the open BetterSirius screen, plus the grade program label and period code the user chose. `src/ui/saved-location.ts` keeps it in the tab's `sessionStorage` so a reload can reopen that screen; the browser discards it when the tab closes.
 
 ## Failure behavior
 

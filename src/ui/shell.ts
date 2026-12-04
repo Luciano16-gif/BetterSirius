@@ -1,5 +1,6 @@
 import { SHELL_HOST_ID } from "../core/constants";
 import { createResponsiveViewport } from "./responsive-viewport";
+import { isShellRoute, type ShellRoute } from "./saved-location";
 import type { ProgramSelection, ProgramSelectionResult } from "../academic/history";
 import type { ReadOnlyNavigationResult } from "../navigation/academic-navigator";
 import type { AcademicOfferSearchResult } from "../academic/offer";
@@ -25,6 +26,7 @@ import type {
 
 export interface ShellController {
   update(model: ShellModel): void;
+  restore(route: ShellRoute): void;
   dispose(): void;
 }
 
@@ -47,9 +49,14 @@ export interface ShellOptions {
   readonly onSelectHistoricalProgram?: (selection: ProgramSelection) => Promise<ProgramSelectionResult>;
   readonly onSetHistoricalWithdrawn?: (enabled: boolean) => Promise<ProgramSelectionResult>;
   readonly onSelectHistoricalPeriod?: (selection: AcademicHistoryPeriod) => Promise<ProgramSelectionResult>;
+  readonly onRouteChange?: (route: ShellRoute) => void;
 }
 
 type GradeInquiryKind = "historical" | "period";
+type NavigationAction = () => Promise<ReadOnlyNavigationResult>;
+
+const RESTORE_ATTEMPTS = 5;
+const RESTORE_RETRY_MS = 1_500;
 type PaymentView = "pronto-pago" | "web-payments";
 
 const PRONTO_PAGO_LABEL = "Descuento por Pronto Pago";
@@ -111,6 +118,33 @@ export function mountBetterSiriusShell(
   let openingPayment = false;
   let activePayment: PaymentView | undefined;
   let pendingOfferResultFocus: string | undefined;
+  let currentRoute: ShellRoute = "home";
+  let navigatingToGrades = false;
+
+  const presentedModel = (model: ShellModel): ShellModel => {
+    const history = model.academicHistory;
+    return navigatingToGrades && !history.pending
+      ? { ...model, academicHistory: { ...history, pending: "opening" } }
+      : model;
+  };
+
+  const setRoute = (route: ShellRoute): void => {
+    if (route === currentRoute) return;
+    currentRoute = route;
+    options.onRouteChange?.(route);
+  };
+
+  const retryWhileOnRoute = (
+    route: ShellRoute,
+    action: NavigationAction | undefined,
+  ): NavigationAction | undefined => action && (async () => {
+    for (let attempt = 1; ; attempt += 1) {
+      const result = await action();
+      if (result !== "not-found" || attempt === RESTORE_ATTEMPTS || currentRoute !== route) return result;
+      await new Promise((resolve) => window.setTimeout(resolve, RESTORE_RETRY_MS));
+      if (currentRoute !== route) return result;
+    }
+  });
 
   const showOriginal = (): void => {
     responsiveViewport.deactivate();
@@ -156,11 +190,12 @@ export function mountBetterSiriusShell(
     }
   };
 
-  const openPayment = async (view: PaymentView): Promise<void> => {
+  const openPayment = async (view: PaymentView, restoring = false): Promise<void> => {
     if (openingPayment) return;
     const isProntoPago = view === "pronto-pago";
     const label = isProntoPago ? PRONTO_PAGO_LABEL : WEB_PAYMENTS_LABEL;
     showPanel("payments", isProntoPago ? "payments" : "web-payments");
+    setRoute(view);
     paymentTitle.textContent = label;
     prontoPagoView.hidden = !isProntoPago;
     webPaymentsView.hidden = isProntoPago;
@@ -179,7 +214,8 @@ export function mountBetterSiriusShell(
     openingPayment = true;
     prontoPagoSwitch.disabled = true;
     webPaymentsSwitch.disabled = true;
-    const action = isProntoPago ? options.onOpenProntoPago : options.onOpenWebPayments;
+    const directAction = isProntoPago ? options.onOpenProntoPago : options.onOpenWebPayments;
+    const action = restoring ? retryWhileOnRoute(view, directAction) : directAction;
     const result = action ? await action().catch(() => "not-found" as const) : "not-found";
     openingPayment = false;
     prontoPagoSwitch.disabled = false;
@@ -192,6 +228,100 @@ export function mountBetterSiriusShell(
       return;
     }
     activePayment = view;
+  };
+
+  const openGrades = (inquiry: GradeInquiryKind, trigger?: HTMLButtonElement, restoring = false): void => {
+    const route = inquiry === "period" ? "period-grades" : "historical-grades";
+    gradeInquiry = inquiry;
+    renderAcademicHistory(shadow, presentedModel(currentModel).academicHistory, gradeInquiry);
+    showPanel("history", "requests");
+    setRoute(route);
+    const button = trigger ?? shadow.querySelector<HTMLButtonElement>(
+      inquiry === "period" ? "[data-history-view] [data-open-period-grades]" : "[data-history-view] [data-open-history]",
+    );
+    const context = rootActionContext(shadow, button ?? undefined);
+    if (!context) return;
+    const canReuseCurrentApplication = currentModel.academicHistory.pending !== undefined
+      || currentModel.academicHistory.state === "initial"
+      || currentModel.academicHistory.state === "results"
+      || currentModel.academicHistory.state === "empty";
+    if (canReuseCurrentApplication && !restoring) {
+      context.status.hidden = true;
+      return;
+    }
+    const directAction = inquiry === "period" ? options.onOpenPeriodGrades : options.onOpenHistoricalGrades;
+    const action = restoring ? retryWhileOnRoute(route, directAction) : directAction;
+    navigatingToGrades = true;
+    renderAcademicHistory(shadow, presentedModel(currentModel).academicHistory, gradeInquiry);
+    void openGradeInquiry(context, action, inquiry).finally(() => {
+      navigatingToGrades = false;
+      renderAcademicHistory(shadow, currentModel.academicHistory, gradeInquiry);
+    });
+  };
+
+  const openOffer = (trigger?: HTMLButtonElement, restoring = false): void => {
+    showPanel("offer", "enrollment");
+    setRoute("academic-offer");
+    const canReuseCurrentApplication = currentModel.academicOffer.pending !== undefined
+      || currentModel.academicOffer.state === "initial"
+      || currentModel.academicOffer.state === "results"
+      || currentModel.academicOffer.state === "empty";
+    if (canReuseCurrentApplication) return;
+    const button = trigger ?? shadow.querySelector<HTMLButtonElement>("[data-offer-view] [data-open-academic-offer]");
+    if (!button) return;
+    const action = restoring
+      ? retryWhileOnRoute("academic-offer", options.onOpenAcademicOffer)
+      : options.onOpenAcademicOffer;
+    void openAcademicOffer(shadow, button, action);
+  };
+
+  const openRegistration = (trigger?: HTMLButtonElement, restoring = false): void => {
+    showPanel("registration-window", "enrollment");
+    setRoute("registration-window");
+    const canReuseCurrentApplication = currentModel.registrationWindow.pending !== undefined
+      || currentModel.registrationWindow.state === "results";
+    if (canReuseCurrentApplication) return;
+    const button = trigger ?? shadow.querySelector<HTMLButtonElement>(
+      "[data-registration-window-view] [data-open-registration-window]",
+    );
+    if (!button) return;
+    const action = restoring
+      ? retryWhileOnRoute("registration-window", options.onOpenRegistrationWindow)
+      : options.onOpenRegistrationWindow;
+    void openRegistrationWindow(shadow, button, action);
+  };
+
+  const restore = (route: ShellRoute): void => {
+    switch (route) {
+      case "home":
+        return;
+      case "academic":
+        showPanel("academic", route);
+        setRoute(route);
+        return;
+      case "enrollment":
+      case "term":
+      case "requests":
+        showPanel("academic", route, route);
+        setRoute(route);
+        return;
+      case "historical-grades":
+        openGrades("historical", undefined, true);
+        return;
+      case "period-grades":
+        openGrades("period", undefined, true);
+        return;
+      case "academic-offer":
+        openOffer(undefined, true);
+        return;
+      case "registration-window":
+        openRegistration(undefined, true);
+        return;
+      case "pronto-pago":
+      case "web-payments":
+        void openPayment(route, true);
+        return;
+    }
   };
 
   for (const button of originalButtons) button.addEventListener("click", showOriginal);
@@ -207,6 +337,8 @@ export function mountBetterSiriusShell(
         button.dataset.route ?? button.dataset.view ?? "home",
         button.dataset.academicFocus,
       );
+      const route = button.dataset.view === "history" ? "historical-grades" : button.dataset.route;
+      if (isShellRoute(route)) setRoute(route);
     });
   }
   shadow.addEventListener("click", (event) => {
@@ -294,14 +426,7 @@ export function mountBetterSiriusShell(
       ? event.target.closest<HTMLButtonElement>("[data-open-academic-offer]")
       : null;
     if (offerTarget) {
-      showPanel("offer", "enrollment");
-      const canReuseCurrentApplication = currentModel.academicOffer.pending !== undefined
-        || currentModel.academicOffer.state === "initial"
-        || currentModel.academicOffer.state === "results"
-        || currentModel.academicOffer.state === "empty";
-      if (!canReuseCurrentApplication) {
-        void openAcademicOffer(shadow, offerTarget, options.onOpenAcademicOffer);
-      }
+      openOffer(offerTarget);
       return;
     }
     const paymentMessagesTarget = event.target instanceof Element
@@ -326,16 +451,7 @@ export function mountBetterSiriusShell(
       ? event.target.closest<HTMLButtonElement>("[data-open-registration-window]")
       : null;
     if (registrationWindowTarget) {
-      showPanel("registration-window", "enrollment");
-      const canReuseCurrentApplication = currentModel.registrationWindow.pending !== undefined
-        || currentModel.registrationWindow.state === "results";
-      if (!canReuseCurrentApplication) {
-        void openRegistrationWindow(
-          shadow,
-          registrationWindowTarget,
-          options.onOpenRegistrationWindow,
-        );
-      }
+      openRegistration(registrationWindowTarget);
       return;
     }
     const target = event.target instanceof Element
@@ -346,19 +462,7 @@ export function mountBetterSiriusShell(
       : null;
     const inquiryTarget = periodTarget ?? target;
     if (!inquiryTarget) return;
-    gradeInquiry = periodTarget ? "period" : "historical";
-    renderAcademicHistory(shadow, currentModel.academicHistory, gradeInquiry);
-    showPanel("history", "requests");
-    const context = rootActionContext(shadow, inquiryTarget);
-    const action = gradeInquiry === "period"
-      ? options.onOpenPeriodGrades
-      : options.onOpenHistoricalGrades;
-    const canReuseCurrentApplication = currentModel.academicHistory.pending !== undefined
-      || currentModel.academicHistory.state === "initial"
-      || currentModel.academicHistory.state === "results"
-      || currentModel.academicHistory.state === "empty";
-    if (context && canReuseCurrentApplication) context.status.hidden = true;
-    else if (context) void openGradeInquiry(context, action, gradeInquiry);
+    openGrades(periodTarget ? "period" : "historical", inquiryTarget);
   });
   shadow.addEventListener("submit", (event) => {
     const lookupForm = event.target instanceof HTMLFormElement
@@ -394,7 +498,7 @@ export function mountBetterSiriusShell(
 
   const update = (model: ShellModel): void => {
     currentModel = model;
-    renderModel(shadow, model, gradeInquiry);
+    renderModel(shadow, presentedModel(model), gradeInquiry);
     if (pendingOfferResultFocus
       && !model.academicOffer.pending
       && model.academicOffer.state === "results"
@@ -411,6 +515,7 @@ export function mountBetterSiriusShell(
 
   return {
     update,
+    restore,
     dispose(): void {
       responsiveViewport.dispose();
       document.body.style.overflow = previousOverflow;
@@ -533,13 +638,13 @@ async function selectHistoricalProgram(
 }
 
 interface HistoryActionContext {
-  readonly button: HTMLButtonElement;
+  readonly button?: HTMLButtonElement;
   readonly status: HTMLElement;
 }
 
-function rootActionContext(root: ShadowRoot, button: HTMLButtonElement): HistoryActionContext | null {
+function rootActionContext(root: ShadowRoot, button?: HTMLButtonElement): HistoryActionContext | null {
   const status = root.querySelector<HTMLElement>("[data-history-action-status]");
-  return status ? { button, status } : null;
+  return status ? { ...(button ? { button } : {}), status } : null;
 }
 
 async function openGradeInquiry(
@@ -547,7 +652,7 @@ async function openGradeInquiry(
   action: ShellOptions["onOpenHistoricalGrades"] | ShellOptions["onOpenPeriodGrades"],
   inquiry: GradeInquiryKind,
 ): Promise<void> {
-  context.button.disabled = true;
+  if (context.button) context.button.disabled = true;
   context.status.hidden = false;
   context.status.textContent = inquiry === "period"
     ? "Abriendo calificaciones del período…"
@@ -564,7 +669,7 @@ async function openGradeInquiry(
     busy: "Ya hay una navegación en curso.",
   };
   context.status.textContent = messages[result];
-  context.button.disabled = false;
+  if (context.button) context.button.disabled = false;
 }
 
 async function openAcademicOffer(
