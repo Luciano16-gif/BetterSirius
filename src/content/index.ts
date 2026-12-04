@@ -1,5 +1,7 @@
 import type {
+  AcademicHistoryModel,
   AcademicHistoryPending,
+  AcademicHistoryProgram,
   AcademicOfferLookupPending,
   AcademicOfferPending,
   ShellModel,
@@ -11,12 +13,19 @@ import { AcademicOfferController } from "../academic/offer";
 import { reconcileAcademicOffer } from "../academic/offer-flow";
 import { detectPortalSurface } from "../detection/portal-detector";
 import { FrameRegistry } from "../registry/frame-registry";
-import { AcademicNavigator } from "../navigation/academic-navigator";
+import { AcademicNavigator, type ReadOnlyNavigationResult } from "../navigation/academic-navigator";
 import { FinancialNavigator } from "../navigation/financial-navigator";
 import { HistoryProgramController } from "../navigation/history-program-controller";
 import { HistoryPeriodController } from "../navigation/history-period-controller";
 import { assertAllowedRuntimeLocation } from "../safety/runtime-policy";
 import { mountBetterSiriusShell } from "../ui/shell";
+import {
+  readSavedLocation,
+  tabStorage,
+  writeSavedLocation,
+  type SavedHistoryPeriod,
+  type SavedLocation,
+} from "../ui/saved-location";
 import { mountBetterSiriusLogin } from "../login/login-shell";
 import {
   startWebPaymentsFramePublisher,
@@ -29,6 +38,8 @@ import {
   validateWebPaymentsRuntimeSources,
 } from "../finance/web-payments-runtime";
 import { listenForProntoPago } from "../finance/pronto-pago-runtime";
+
+const GRADES_SESSION_RELEASE_TIMEOUT_MS = 10_000;
 
 function start(): void {
   assertAllowedRuntimeLocation(window.location);
@@ -74,6 +85,30 @@ function start(): void {
   const bridgedWebPayments = new Map<string | Window, WebPaymentsModel>();
   let paymentFrames: ReadonlySet<HTMLIFrameElement> = new Set();
   let localWebPayments: WebPaymentsModel = { state: "unavailable" };
+  const storage = tabStorage(window);
+  let savedLocation: SavedLocation = readSavedLocation(storage) ?? { route: "home" };
+  const restoresHistory = savedLocation.route === "historical-grades" || savedLocation.route === "period-grades";
+  let programToRestore = restoresHistory ? savedLocation.program : undefined;
+  let periodToRestore: SavedHistoryPeriod | undefined = restoresHistory ? savedLocation.period : undefined;
+  let observedHistory: AcademicHistoryModel = model.academicHistory;
+  let programDiscovery: "idle" | "discovering" | readonly AcademicHistoryProgram[] = "idle";
+  let gradesNeedFreshSession = pageWasReloaded();
+  let releasingGradesSession = false;
+  let gradesSessionReleased: (() => void) | undefined;
+  const saveLocation = (next: SavedLocation): void => {
+    savedLocation = next;
+    writeSavedLocation(storage, next);
+  };
+  const presentHistory = (history: AcademicHistoryModel): AcademicHistoryModel => {
+    if (history.pending || history.state !== "initial" || history.programs?.length) return history;
+    if (typeof programDiscovery === "string") return { ...history, pending: "opening" };
+    return programDiscovery.length > 0 ? { ...history, programs: programDiscovery } : history;
+  };
+  const showHistory = (history: AcademicHistoryModel): void => {
+    observedHistory = history;
+    if (history.pending || history.state !== "initial") programDiscovery = "idle";
+    model = { ...model, academicHistory: presentHistory(history) };
+  };
 
   const readBridgedWebPayments = (): WebPaymentsModel => {
     if (localWebPayments.state !== "unavailable") return localWebPayments;
@@ -137,8 +172,9 @@ function start(): void {
     if (historyTimeout !== undefined) window.clearTimeout(historyTimeout);
     historyTimeout = window.setTimeout(() => {
       historyTimeout = undefined;
-      model = { ...model, academicHistory: historyFlow.expire() };
+      showHistory(historyFlow.expire());
       shell.update(model);
+      continueHistoryFlow();
     }, 45_000);
   };
 
@@ -234,17 +270,45 @@ function start(): void {
     shell.update(model);
   };
 
+  const releaseGradesSession = async (target: "historical" | "period"): Promise<ReadOnlyNavigationResult> => {
+    const result = target === "period"
+      ? await navigator.openHistoricalGrades()
+      : await navigator.openPeriodGrades();
+    if (result !== "activated") return result;
+    releasingGradesSession = true;
+    beginHistoryOperation("opening");
+    shell.update(model);
+    await new Promise<void>((resolve) => {
+      const timeout = window.setTimeout(resolve, GRADES_SESSION_RELEASE_TIMEOUT_MS);
+      gradesSessionReleased = () => {
+        window.clearTimeout(timeout);
+        resolve();
+      };
+    });
+    gradesSessionReleased = undefined;
+    releasingGradesSession = false;
+    return result;
+  };
+
+  const openGrades = async (target: "historical" | "period"): Promise<ReadOnlyNavigationResult> => {
+    if (gradesNeedFreshSession) {
+      const released = await releaseGradesSession(target);
+      if (released !== "activated") return released;
+      gradesNeedFreshSession = false;
+    }
+    const result = target === "period"
+      ? await navigator.openPeriodGrades()
+      : await navigator.openHistoricalGrades();
+    if (result === "activated") {
+      beginHistoryOperation("opening");
+      shell.update(model);
+    }
+    return result;
+  };
+
   shell = mountBetterSiriusShell(document, model, {
-    onOpenHistoricalGrades: async () => {
-      const result = await navigator.openHistoricalGrades();
-      if (result === "activated") beginHistoryOperation("opening");
-      return result;
-    },
-    onOpenPeriodGrades: async () => {
-      const result = await navigator.openPeriodGrades();
-      if (result === "activated") beginHistoryOperation("opening");
-      return result;
-    },
+    onOpenHistoricalGrades: () => openGrades("historical"),
+    onOpenPeriodGrades: () => openGrades("period"),
     onOpenAcademicOffer: async () => {
       const previous = model.academicOffer;
       beginOfferOperation("opening");
@@ -425,19 +489,74 @@ function start(): void {
       }
       return result;
     },
-    onDiscoverHistoricalPrograms: () => programController.discover(),
+    onDiscoverHistoricalPrograms: () => discoverPrograms(),
     onSelectHistoricalProgram: (selection) => {
       const result = programController.activate(selection);
-      if (result === "activated") beginHistoryOperation("program");
+      if (result === "activated") {
+        programToRestore = undefined;
+        periodToRestore = undefined;
+        saveLocation({ route: savedLocation.route, program: selection.label });
+        beginHistoryOperation("program");
+      }
       return Promise.resolve(result);
     },
     onSetHistoricalWithdrawn: (enabled) => Promise.resolve(programController.setWithdrawnCourses(enabled)),
     onSelectHistoricalPeriod: (selection) => {
       const result = periodController.activate(selection);
-      if (result === "activated") beginHistoryOperation("period", selection.code);
+      if (result === "activated") {
+        periodToRestore = undefined;
+        saveLocation({
+          ...savedLocation,
+          period: { code: selection.code, academicYear: selection.academicYear },
+        });
+        beginHistoryOperation("period", selection.code);
+      }
       return Promise.resolve(result);
     },
+    onRouteChange: (route) => {
+      if (route === savedLocation.route) return;
+      programToRestore = undefined;
+      periodToRestore = undefined;
+      saveLocation({ route });
+    },
   });
+
+  const discoverPrograms = async (): Promise<readonly AcademicHistoryProgram[]> => {
+    programDiscovery = "discovering";
+    const programs = await programController.discover().catch(() => []);
+    if (programDiscovery !== "discovering") return programs;
+    programDiscovery = programs;
+    const label = programToRestore;
+    programToRestore = undefined;
+    const program = label ? programs.find((candidate) => candidate.label === label) : undefined;
+    if (program && programController.activate(program) === "activated") {
+      beginHistoryOperation("program");
+    } else {
+      if (label) periodToRestore = undefined;
+      showHistory(observedHistory);
+    }
+    shell.update(model);
+    return programs;
+  };
+
+  const continueHistoryFlow = (): void => {
+    const history = observedHistory;
+    if (history.pending || releasingGradesSession) return;
+    if (history.state === "initial") {
+      if (programDiscovery === "idle" && !history.programs?.length) void discoverPrograms();
+      return;
+    }
+    if (!periodToRestore || (history.state !== "results" && history.state !== "empty")) return;
+    const saved = periodToRestore;
+    programToRestore = undefined;
+    periodToRestore = undefined;
+    const period = history.periods?.find((candidate) =>
+      candidate.code === saved.code && candidate.academicYear === saved.academicYear,
+    );
+    if (!period || period.active || periodController.activate(period) !== "activated") return;
+    beginHistoryOperation("period", period.code);
+    shell.update(model);
+  };
   const registry = new FrameRegistry(
     document,
     ({ portalState, applications, academicHistory, academicOffer, registrationWindow, webPayments }) => {
@@ -453,6 +572,7 @@ function start(): void {
           ),
         }
       : academicHistory;
+    if (academicHistory.state === "initial") gradesSessionReleased?.();
     const coordinatedHistory = historyFlow.reconcile(enrichedHistory);
     if (!coordinatedHistory.pending && historyTimeout !== undefined) {
       window.clearTimeout(historyTimeout);
@@ -490,12 +610,13 @@ function start(): void {
       ...model,
       portalState,
       applications,
-      academicHistory: coordinatedHistory,
       academicOffer: coordinatedOffer,
       registrationWindow: coordinatedRegistrationWindow,
       webPayments: coordinatedWebPayments,
     };
+    showHistory(coordinatedHistory);
     shell.update(model);
+    continueHistoryFlow();
     },
     (frames) => {
       paymentFrames = frames;
@@ -512,6 +633,7 @@ function start(): void {
   );
 
   if (detection.kind === "portal-shell") registry.start();
+  shell.restore(savedLocation.route);
 
   disposeOnPageHide(() => {
     registry.stop();
@@ -527,6 +649,11 @@ function start(): void {
     bridgedWebPayments.clear();
     shell.dispose();
   });
+}
+
+function pageWasReloaded(): boolean {
+  const entry = performance.getEntriesByType?.("navigation")[0];
+  return entry !== undefined && "type" in entry && entry.type === "reload";
 }
 
 function disposeOnPageHide(dispose: () => void): void {

@@ -11,6 +11,7 @@ The current MVP foundation includes a responsive sign-in presentation, functiona
 - Never persists complete URLs, cookies, hidden fields, SAP secure IDs, or Web Dynpro transport state.
 - Never reads or copies login input values. The user activates Sirius's existing submit control and form directly.
 - Keeps parsed academic-history values in memory only and removes them with the page.
+- Remembers only the open BetterSirius screen, plus the grade program label and period code the user chose, in the tab's `sessionStorage`. After a reload it reopens that screen through the same menu navigation, retrying while the Sirius menu loads. Because Sirius keeps an opened grade screen's data on the server across browser reloads, the first grade query after a reload briefly opens the other grade query first, so Sirius starts a fresh session and reads current grades. The browser discards this when the tab closes.
 - Delegates explicit read interactions already visible in Sirius. Offer and lookup searches may reopen the allowlisted offer view and repeat the search once after a recognized SAP error. A second error stops recovery. Other actions never retry automatically. It never submits mutating academic forms, runs speculative searches, searches per keystroke, or keeps a session alive.
 - Falls back to Sirius original when the state is unknown.
 - Uses only synthetic local HTML in automated tests.

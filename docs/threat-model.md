@@ -22,7 +22,7 @@ Academic records, identity information, balances, registration windows, credenti
 - Complete URLs and hidden state never enter the domain model, cache, or logs.
 - No credentials are read. Browser autofill targets the same native fields, and submission occurs only through the user's direct interaction with the native Sirius control. Supported academic values are read only from an already rendered compatible result table and remain in page memory.
 - Academic-process detection emits fixed catalog constants and a presence boolean; arbitrary portal text is discarded.
-- Parsed history and academic-offer cells are HTML-escaped before rendering and are never logged or persisted.
+- Parsed history and academic-offer cells are HTML-escaped before rendering and are never logged or persisted. The saved reload location holds only a fixed screen name, the chosen program label, and a period code, all in tab-scoped `sessionStorage`.
 - Tests globally fail if code attempts `fetch`, XHR, WebSocket, or beacon traffic.
 - Tests scan extension source for network and form-submission primitives.
 - Only synthetic, sanitized fixtures are accepted in the test suite.

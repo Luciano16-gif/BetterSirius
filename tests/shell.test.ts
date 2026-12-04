@@ -443,7 +443,7 @@ describe("responsive shell", () => {
     [readyModel.academicHistory, "SYN-204"],
     [{ state: "empty", courses: [] } as const, "No hay materias en este período"],
     [{ state: "unknown", courses: [] } as const, "La pantalla no es reconocible"],
-  ])("renders the period-grade route safely for %#", (academicHistory, expectedText) => {
+  ])("renders the period-grade route safely for %#", async (academicHistory, expectedText) => {
     const controller = mountBetterSiriusShell(document, { ...readyModel, academicHistory });
     const shadow = document.getElementById(SHELL_HOST_ID)?.shadowRoot;
 
@@ -453,7 +453,7 @@ describe("responsive shell", () => {
     expect(shadow?.querySelector("[data-history-title]")?.textContent).toBe(
       "Consulta de Calificaciones Período",
     );
-    expect(shadow?.querySelector("[data-history-view]")?.textContent).toContain(expectedText);
+    await vi.waitFor(() => expect(shadow?.querySelector("[data-history-view]")?.textContent).toContain(expectedText));
     controller.dispose();
   });
 
@@ -820,6 +820,113 @@ describe("responsive shell", () => {
 
     expect(text).toContain("intentará reabrirla una vez");
     expect(text).not.toContain("Reintentar");
+    controller.dispose();
+  });
+});
+
+describe("route restoration", () => {
+  const closedModel: ShellModel = {
+    ...readyModel,
+    academicHistory: { state: "unavailable", courses: [] },
+    registrationWindow: { state: "unavailable" },
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("reports each route the user opens", () => {
+    const onRouteChange = vi.fn();
+    const controller = mountBetterSiriusShell(document, readyModel, { onRouteChange });
+    const shadow = document.getElementById(SHELL_HOST_ID)!.shadowRoot!;
+
+    shadow.querySelector<HTMLButtonElement>("[data-academic-focus='requests']")!.click();
+    shadow.querySelector<HTMLButtonElement>("[data-open-period-grades]")!.click();
+    shadow.querySelector<HTMLButtonElement>("[data-panel='home'] [data-view='history']")!.click();
+    shadow.querySelector<HTMLButtonElement>(".navigation [data-route='home']")!.click();
+
+    expect(onRouteChange.mock.calls.map(([route]) => route)).toEqual([
+      "requests",
+      "period-grades",
+      "historical-grades",
+      "home",
+    ]);
+    controller.dispose();
+  });
+
+  it("reopens the saved grade route in Sirius after a reload", async () => {
+    const onOpenPeriodGrades = vi.fn().mockResolvedValue("activated" as const);
+    const onRouteChange = vi.fn();
+    const controller = mountBetterSiriusShell(document, closedModel, { onOpenPeriodGrades, onRouteChange });
+    const shadow = document.getElementById(SHELL_HOST_ID)!.shadowRoot!;
+
+    controller.restore("period-grades");
+
+    expect(shadow.querySelector<HTMLElement>("[data-panel='history']")!.hidden).toBe(false);
+    expect(shadow.querySelector("[data-history-title]")!.textContent).toBe("Consulta de Calificaciones Período");
+    await vi.waitFor(() => expect(onOpenPeriodGrades).toHaveBeenCalledOnce());
+    expect(onRouteChange).toHaveBeenCalledWith("period-grades");
+    controller.dispose();
+  });
+
+  it("waits for the Sirius menu while restoring a route", async () => {
+    vi.useFakeTimers();
+    const onOpenRegistrationWindow = vi.fn()
+      .mockResolvedValueOnce("not-found" as const)
+      .mockResolvedValueOnce("activated" as const);
+    const controller = mountBetterSiriusShell(document, closedModel, { onOpenRegistrationWindow });
+
+    controller.restore("registration-window");
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    expect(onOpenRegistrationWindow).toHaveBeenCalledTimes(2);
+    controller.dispose();
+  });
+
+  it("stops restoring when the user leaves the saved route", async () => {
+    vi.useFakeTimers();
+    const onOpenHistoricalGrades = vi.fn().mockResolvedValue("not-found" as const);
+    const controller = mountBetterSiriusShell(document, closedModel, { onOpenHistoricalGrades });
+    const shadow = document.getElementById(SHELL_HOST_ID)!.shadowRoot!;
+
+    controller.restore("historical-grades");
+    await vi.advanceTimersByTimeAsync(0);
+    shadow.querySelector<HTMLButtonElement>(".navigation [data-route='home']")!.click();
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(onOpenHistoricalGrades).toHaveBeenCalledOnce();
+    controller.dispose();
+  });
+
+  it("shows the loading state instead of the closed state while reaching Sirius", async () => {
+    vi.useFakeTimers();
+    const onOpenPeriodGrades = vi.fn()
+      .mockResolvedValueOnce("not-found" as const)
+      .mockResolvedValueOnce("not-found" as const);
+    const controller = mountBetterSiriusShell(document, closedModel, { onOpenPeriodGrades });
+    const view = document.getElementById(SHELL_HOST_ID)!.shadowRoot!.querySelector("[data-history-view]")!;
+
+    controller.restore("period-grades");
+    expect(view.textContent).toContain("Abriendo Consulta de Calificaciones Período");
+    controller.update({ ...closedModel });
+    expect(view.textContent).toContain("Abriendo Consulta de Calificaciones Período");
+    expect(view.textContent).not.toContain("El historial no está abierto");
+
+    onOpenPeriodGrades.mockResolvedValue("not-found");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(view.textContent).toContain("El historial no está abierto");
+    controller.dispose();
+  });
+
+  it("does not activate Sirius when restoring the home route", () => {
+    const onOpenHistoricalGrades = vi.fn();
+    const onRouteChange = vi.fn();
+    const controller = mountBetterSiriusShell(document, closedModel, { onOpenHistoricalGrades, onRouteChange });
+
+    controller.restore("home");
+
+    expect(onOpenHistoricalGrades).not.toHaveBeenCalled();
+    expect(onRouteChange).not.toHaveBeenCalled();
     controller.dispose();
   });
 });
