@@ -1,7 +1,7 @@
 import { SHELL_HOST_ID } from "../core/constants";
 import { createResponsiveViewport } from "./responsive-viewport";
 import { isShellRoute, type ShellRoute } from "./saved-location";
-import type { ProgramSelection, ProgramSelectionResult } from "../academic/history";
+import { HISTORY_STATISTIC_LABELS, type ProgramSelection, type ProgramSelectionResult } from "../academic/history";
 import type { ReadOnlyNavigationResult } from "../navigation/academic-navigator";
 import type { AcademicOfferSearchResult } from "../academic/offer";
 import type {
@@ -12,6 +12,7 @@ import type {
   AcademicHistoryModel,
   AcademicHistoryPeriod,
   AcademicHistoryProgram,
+  AcademicHistoryStatistics,
   AcademicOfferLookupModel,
   AcademicOfferLookupOption,
   AcademicOfferModel,
@@ -106,6 +107,7 @@ export function mountBetterSiriusShell(
     shadow.querySelectorAll<HTMLButtonElement>(".navigation [data-route]"),
   );
   const panels = Array.from(shadow.querySelectorAll<HTMLElement>("[data-panel]"));
+  const historyStatus = requiredElement<HTMLElement>(shadow, "[data-history-action-status]");
   const paymentsPanel = requiredElement<HTMLElement>(shadow, "[data-panel='payments']");
   const paymentTitle = requiredElement<HTMLElement>(paymentsPanel, "[data-payments-title]");
   const paymentStatus = requiredElement<HTMLElement>(paymentsPanel, "[data-payments-action-status]");
@@ -230,33 +232,35 @@ export function mountBetterSiriusShell(
     activePayment = view;
   };
 
-  const openGrades = (inquiry: GradeInquiryKind, trigger?: HTMLButtonElement, restoring = false): void => {
+  const openGrades = async (inquiry: GradeInquiryKind, restoring = false): Promise<void> => {
     const route = inquiry === "period" ? "period-grades" : "historical-grades";
     gradeInquiry = inquiry;
     renderAcademicHistory(shadow, presentedModel(currentModel).academicHistory, gradeInquiry);
     showPanel("history", "requests");
     setRoute(route);
-    const button = trigger ?? shadow.querySelector<HTMLButtonElement>(
-      inquiry === "period" ? "[data-history-view] [data-open-period-grades]" : "[data-history-view] [data-open-history]",
-    );
-    const context = rootActionContext(shadow, button ?? undefined);
-    if (!context) return;
+    historyStatus.hidden = true;
+    if (navigatingToGrades) return;
     const canReuseCurrentApplication = currentModel.academicHistory.pending !== undefined
       || currentModel.academicHistory.state === "initial"
       || currentModel.academicHistory.state === "results"
       || currentModel.academicHistory.state === "empty";
-    if (canReuseCurrentApplication && !restoring) {
-      context.status.hidden = true;
-      return;
-    }
+    if (canReuseCurrentApplication && !restoring) return;
     const directAction = inquiry === "period" ? options.onOpenPeriodGrades : options.onOpenHistoricalGrades;
     const action = restoring ? retryWhileOnRoute(route, directAction) : directAction;
     navigatingToGrades = true;
     renderAcademicHistory(shadow, presentedModel(currentModel).academicHistory, gradeInquiry);
-    void openGradeInquiry(context, action, inquiry).finally(() => {
-      navigatingToGrades = false;
-      renderAcademicHistory(shadow, currentModel.academicHistory, gradeInquiry);
-    });
+    const result = action ? await action().catch(() => "not-found" as const) : "not-found";
+    navigatingToGrades = false;
+    renderAcademicHistory(shadow, currentModel.academicHistory, gradeInquiry);
+    if (result === "activated" || currentRoute !== route) return;
+
+    const messages: Readonly<Record<Exclude<ReadOnlyNavigationResult, "activated">, string>> = {
+      "not-found": "No encontré el acceso en la pantalla actual. Abre Procesos Académicos en Sirius original y vuelve a intentarlo.",
+      ambiguous: "Sirius mostró más de un acceso posible. BetterSirius no seleccionará uno al azar.",
+      busy: "Ya hay una navegación en curso.",
+    };
+    historyStatus.textContent = messages[result];
+    historyStatus.hidden = false;
   };
 
   const openOffer = (trigger?: HTMLButtonElement, restoring = false): void => {
@@ -306,10 +310,10 @@ export function mountBetterSiriusShell(
         setRoute(route);
         return;
       case "historical-grades":
-        openGrades("historical", undefined, true);
+        void openGrades("historical", true);
         return;
       case "period-grades":
-        openGrades("period", undefined, true);
+        void openGrades("period", true);
         return;
       case "academic-offer":
         openOffer(undefined, true);
@@ -462,7 +466,7 @@ export function mountBetterSiriusShell(
       : null;
     const inquiryTarget = periodTarget ?? target;
     if (!inquiryTarget) return;
-    openGrades(periodTarget ? "period" : "historical", inquiryTarget);
+    void openGrades(periodTarget ? "period" : "historical");
   });
   shadow.addEventListener("submit", (event) => {
     const lookupForm = event.target instanceof HTMLFormElement
@@ -635,41 +639,6 @@ async function selectHistoricalProgram(
   button.textContent = result === "stale"
     ? "La lista cambió; elige de nuevo"
     : "No se encontró el selector";
-}
-
-interface HistoryActionContext {
-  readonly button?: HTMLButtonElement;
-  readonly status: HTMLElement;
-}
-
-function rootActionContext(root: ShadowRoot, button?: HTMLButtonElement): HistoryActionContext | null {
-  const status = root.querySelector<HTMLElement>("[data-history-action-status]");
-  return status ? { ...(button ? { button } : {}), status } : null;
-}
-
-async function openGradeInquiry(
-  context: HistoryActionContext,
-  action: ShellOptions["onOpenHistoricalGrades"] | ShellOptions["onOpenPeriodGrades"],
-  inquiry: GradeInquiryKind,
-): Promise<void> {
-  if (context.button) context.button.disabled = true;
-  context.status.hidden = false;
-  context.status.textContent = inquiry === "period"
-    ? "Abriendo calificaciones del período…"
-    : "Abriendo historial…";
-  const result = action ? await action() : "not-found";
-  if (result === "activated") {
-    context.status.textContent = "Esperando la respuesta de Sirius…";
-    return;
-  }
-
-  const messages: Readonly<Record<Exclude<ReadOnlyNavigationResult, "activated">, string>> = {
-    "not-found": "No encontré el acceso en la pantalla actual. Abre Procesos Académicos en Sirius original y vuelve a intentarlo.",
-    ambiguous: "Sirius mostró más de un acceso posible. BetterSirius no seleccionará uno al azar.",
-    busy: "Ya hay una navegación en curso.",
-  };
-  context.status.textContent = messages[result];
-  if (context.button) context.button.disabled = false;
 }
 
 async function openAcademicOffer(
@@ -1076,7 +1045,8 @@ function renderAcademicHistory(
           <thead><tr><th>Materia</th><th>Período</th><th>Nota</th><th>Créditos</th><th>Puntos</th><th>Comentarios</th></tr></thead>
           <tbody>${model.courses.map(historyCourseMarkup).join("")}</tbody>
         </table>
-      </div>`;
+      </div>
+      ${historyStatisticsMarkup(model.statistics)}`;
     return;
   }
 
@@ -1087,7 +1057,8 @@ function renderAcademicHistory(
         <span class="empty-rule"></span>
         <h2>No hay materias en este período</h2>
         <p>Sirius no mostró calificaciones para el período seleccionado.</p>
-      </div>`;
+      </div>
+      ${historyStatisticsMarkup(model.statistics)}`;
     return;
   }
 
@@ -1119,6 +1090,21 @@ function renderAcademicHistory(
   const actionAttribute = inquiry === "period" ? "data-open-period-grades" : "data-open-history";
   const actionLabel = inquiry === "period" ? "Abrir consulta del período" : "Abrir historial";
   container.innerHTML = `<div class="history-empty"><span class="empty-rule"></span><h2>${emptyTitle}</h2><p>${copy}</p><button class="primary-action" type="button" ${actionAttribute}>${actionLabel} ${ICONS.arrow}</button></div>`;
+}
+
+function historyStatisticsMarkup(statistics: AcademicHistoryStatistics | undefined): string {
+  if (!statistics) return "";
+  return `
+    <section class="history-statistics" aria-labelledby="history-statistics-title">
+      <h2 id="history-statistics-title">Estadísticas del período</h2>
+      <dl>
+        ${(Object.keys(HISTORY_STATISTIC_LABELS) as (keyof AcademicHistoryStatistics)[]).map((field) => `
+          <div>
+            <dt>${HISTORY_STATISTIC_LABELS[field]}</dt>
+            <dd>${escapeHtml(statistics[field] ?? "—")}</dd>
+          </div>`).join("")}
+      </dl>
+    </section>`;
 }
 
 function historyLoadingMarkup(
@@ -1850,6 +1836,11 @@ function styles(): string {
     .period-option svg { flex: 0 0 auto; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; }
     .period-status { grid-column: 2; align-self: center; margin: 0; color: var(--muted); font-size: 12px; }
     .period-status[hidden] { display: none; }
+    .history-statistics { padding: 18px 0 22px; border-top: 1px solid var(--line); }
+    .history-statistics h2 { margin: 0 0 14px; font-size: 18px; }
+    .history-statistics dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr)); gap: 12px 20px; margin: 0; }
+    .history-statistics dt { color: var(--muted); font-size: 13px; }
+    .history-statistics dd { margin: 3px 0 0; color: var(--blue); font-size: 21px; font-weight: 750; font-variant-numeric: tabular-nums; }
     .history-table-wrap { max-width: 100%; overflow-x: auto; border-top: 1px solid var(--line); }
     .history-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     .history-table th { padding: 13px 12px; color: var(--muted); font-size: 9px; letter-spacing: .08em; text-align: left; text-transform: uppercase; white-space: nowrap; }
@@ -1861,6 +1852,7 @@ function styles(): string {
     .history-table td small { display: block; margin-top: 3px; color: var(--muted); font-size: 9px; white-space: nowrap; }
     .history-grade { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--blue); background: var(--accent-soft); font-size: 14px; }
     .history-empty { padding: 40px 0; border-bottom: 1px solid var(--line); }
+    .history-empty:has(+ .history-statistics) { border-bottom: 0; }
     .history-empty h2 { margin-bottom: 9px; font-size: 24px; }
     .history-empty p { max-width: 620px; margin-bottom: 14px; color: var(--muted); font-size: 13px; line-height: 1.6; }
     .period-empty { min-height: 150px; padding-top: 34px; }

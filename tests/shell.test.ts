@@ -416,9 +416,7 @@ describe("responsive shell", () => {
     expect(shadow?.querySelector("[data-history-title]")?.textContent).toBe(
       "Consulta de Calificaciones Período",
     );
-    expect(shadow?.querySelector("[data-history-action-status]")?.textContent).toBe(
-      "Esperando la respuesta de Sirius…",
-    );
+    expect(shadow?.querySelector<HTMLElement>("[data-history-action-status]")?.hidden).toBe(true);
     controller.dispose();
   });
 
@@ -475,7 +473,7 @@ describe("responsive shell", () => {
     controller.dispose();
   });
 
-  it("delegates an explicit Open History action and reports progress", async () => {
+  it("clears opening progress when grades arrive before navigation returns", async () => {
     const action = vi.fn().mockResolvedValue("activated" as const);
     const controller = mountBetterSiriusShell(
       document,
@@ -485,13 +483,16 @@ describe("responsive shell", () => {
     const shadow = document.getElementById(SHELL_HOST_ID)?.shadowRoot;
     shadow?.querySelector<HTMLButtonElement>("[data-view='history']")?.click();
     shadow?.querySelector<HTMLButtonElement>("[data-panel='history'] [data-open-history]")?.click();
+    const view = shadow?.querySelector("[data-history-view]");
+    expect(view?.querySelector("[role='status']")?.textContent).toContain("Abriendo Consulta Calificaciones Históricas");
+    controller.update(readyModel);
     await Promise.resolve();
     await Promise.resolve();
 
     expect(action).toHaveBeenCalledOnce();
-    expect(shadow?.querySelector("[data-history-action-status]")?.textContent).toBe(
-      "Esperando la respuesta de Sirius…",
-    );
+    expect(view?.textContent).toContain("Materia sintética");
+    expect(view?.querySelector("[role='status']")).toBeNull();
+    expect(shadow?.querySelector<HTMLElement>("[data-history-action-status]")?.hidden).toBe(true);
     controller.dispose();
   });
 
@@ -660,12 +661,13 @@ describe("responsive shell", () => {
     controller.dispose();
   });
 
-  it("keeps the period picker available for a valid empty period", () => {
+  it("renders reported statistics for an empty period and refreshes them with the period", () => {
     const controller = mountBetterSiriusShell(document, {
       ...readyModel,
       academicHistory: {
         state: "empty",
         courses: [],
+        statistics: { approvedCredits: "0", cumulativeIndex: "14,25" },
         periods: [
           { index: 1, code: "SYN-EMPTY", academicYear: "2099", label: "Periodo vacío", active: true },
           { index: 2, code: "SYN-FULL", academicYear: "2098", label: "Periodo con materias", active: false },
@@ -680,6 +682,23 @@ describe("responsive shell", () => {
     expect(panel?.querySelector("[data-history-count]")?.textContent).toBe("00");
     expect(panel?.textContent).toContain("No hay materias en este período");
     expect(panel?.querySelector("[data-open-history], [data-discover-programs]")).toBeNull();
+    const statistics = () => Array.from(panel?.querySelectorAll(".history-statistics dd") ?? [])
+      .map((value) => value.textContent);
+    expect(statistics()).toEqual(["0", "—", "—", "—", "14,25"]);
+    controller.update({
+      ...readyModel,
+      academicHistory: { ...readyModel.academicHistory, pending: "period" },
+    });
+    expect(statistics()).toEqual([]);
+    controller.update({
+      ...readyModel,
+      academicHistory: {
+        ...readyModel.academicHistory,
+        statistics: { approvedCredits: "3", attemptedCredits: "4", points: "48", termIndex: "12,00", cumulativeIndex: "15,50" },
+      },
+    });
+    expect(statistics()).toEqual(["3", "4", "48", "12,00", "15,50"]);
+    expect(panel?.querySelector(".history-table-wrap + .history-statistics")).not.toBeNull();
     controller.dispose();
   });
 

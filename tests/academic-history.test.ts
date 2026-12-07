@@ -68,6 +68,28 @@ describe("academic history parser", () => {
     });
   });
 
+  it("reads Sirius period statistics from labels and fields without recomputing them", () => {
+    const document = fixtureDocument("historical-grades-sap-results.html");
+    document.body.insertAdjacentHTML("beforeend", `
+      <table>
+        <tr><td><span>Créditos Aprobados:</span></td><td><input readonly value="3"></td></tr>
+        <tr><td>Créditos Cursados:</td><td><input readonly value="5"></td></tr>
+        <tr><td>Puntos:</td><td><input readonly value="0"></td></tr>
+        <tr><td><label for="term-index">Índice del trimestre:</label></td><td><input id="term-index" value="12,50"></td></tr>
+        <tr><td>Índice académico acumulado:</td><td><span>14,25</span></td></tr>
+      </table>`);
+    expect(readAcademicHistory(document).statistics).toEqual({
+      approvedCredits: "3",
+      attemptedCredits: "5",
+      points: "0",
+      termIndex: "12,50",
+      cumulativeIndex: "14,25",
+    });
+
+    document.querySelector("#term-index")!.setAttribute("value", "15,75");
+    expect(readAcademicHistory(document).statistics?.termIndex).toBe("15,75");
+  });
+
   it("reads a compatible result table rendered in a nested same-origin iframe", () => {
     const outer = document.createElement("iframe");
     document.body.append(outer);

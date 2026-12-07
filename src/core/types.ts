@@ -88,11 +88,20 @@ export interface AcademicHistoryPeriod {
   readonly active: boolean;
 }
 
+export interface AcademicHistoryStatistics {
+  readonly approvedCredits?: string;
+  readonly attemptedCredits?: string;
+  readonly points?: string;
+  readonly termIndex?: string;
+  readonly cumulativeIndex?: string;
+}
+
 export interface AcademicHistoryModel {
   readonly state: AcademicHistoryState;
   readonly courses: readonly AcademicHistoryCourse[];
   readonly programs?: readonly AcademicHistoryProgram[];
   readonly periods?: readonly AcademicHistoryPeriod[];
+  readonly statistics?: AcademicHistoryStatistics;
   readonly pending?: AcademicHistoryPending;
 }
 
