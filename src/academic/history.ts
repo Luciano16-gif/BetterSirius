@@ -1,6 +1,7 @@
 import type {
   AcademicHistoryCourse,
   AcademicHistoryModel,
+  AcademicHistoryStatistics,
 } from "../core/types";
 import { documentText, normalizedText } from "../detection/text";
 
@@ -32,14 +33,41 @@ const HEADER_ALIASES: Readonly<Record<CourseField, readonly string[]>> = {
   comments: ["comentario", "comentarios", "observaciones"],
 };
 
+export const HISTORY_STATISTIC_LABELS = {
+  approvedCredits: "Créditos aprobados",
+  attemptedCredits: "Créditos cursados",
+  points: "Puntos",
+  termIndex: "Índice del trimestre",
+  cumulativeIndex: "Índice académico acumulado",
+} as const satisfies Record<keyof AcademicHistoryStatistics, string>;
+
+const STATISTIC_FIELDS = new Map(
+  (Object.keys(HISTORY_STATISTIC_LABELS) as (keyof AcademicHistoryStatistics)[])
+    .map((field) => [canonicalHeader(HISTORY_STATISTIC_LABELS[field]), field] as const),
+);
+
 export function readAcademicHistory(document: Document): AcademicHistoryModel {
   const documents = reachableDocuments(document);
-  const tableReads = documents.flatMap((currentDocument) =>
-    Array.from(currentDocument.querySelectorAll("table")).map(readCourseTable),
-  );
-  const courses = deduplicateCourses(tableReads.flatMap((read) => read.courses));
-  if (courses.length > 0) return { state: "results", courses };
-  if (tableReads.some((read) => read.compatible)) return { state: "empty", courses: [] };
+  const periodReads = documents.flatMap((currentDocument) => {
+    const reads = Array.from(currentDocument.querySelectorAll("table"))
+      .map((table) => ({ table, ...readCourseTable(table) }))
+      .filter((read) => read.compatible);
+    if (reads.length === 0) return [];
+
+    const courseTables = new Set(reads.map((read) => read.table));
+    return [{
+      courses: reads.flatMap((read) => read.courses),
+      statistics: readPeriodStatistics(currentDocument, courseTables),
+    }];
+  });
+  if (periodReads.length > 0) {
+    const courses = deduplicateCourses(periodReads.flatMap((read) => read.courses));
+    const hasCourses = courses.length > 0;
+    const statistics = periodReads.find((read) =>
+      Boolean(read.statistics) && (read.courses.length > 0) === hasCourses,
+    )?.statistics;
+    return { state: hasCourses ? "results" : "empty", courses, ...(statistics && { statistics }) };
+  }
 
   const text = documents
     .map((currentDocument) => `${normalizedText(currentDocument.title)} ${documentText(currentDocument)}`)
@@ -54,6 +82,29 @@ export function readAcademicHistory(document: Document): AcademicHistoryModel {
     return { state: "unknown", courses: [] };
   }
   return { state: "unavailable", courses: [] };
+}
+
+function readPeriodStatistics(
+  document: Document,
+  courseTables: ReadonlySet<HTMLTableElement>,
+): AcademicHistoryStatistics | undefined {
+  const statistics: { -readonly [Field in keyof AcademicHistoryStatistics]: string } = {};
+  for (const label of document.querySelectorAll<HTMLLabelElement | HTMLTableCellElement>("label, td, th")) {
+    const field = STATISTIC_FIELDS.get(canonicalHeader(label.textContent ?? ""));
+    if (!field || statistics[field] !== undefined) continue;
+    const cell = label.closest("td, th");
+    const table = cell?.closest("table");
+    if (table && courseTables.has(table)) continue;
+
+    const source = ("control" in label ? label.control : null)
+      ?? label.querySelector("input")
+      ?? label.nextElementSibling
+      ?? cell?.nextElementSibling;
+    const input = source?.matches("input") ? source : source?.querySelector("input");
+    const value = cleanText(input?.getAttribute("value") ?? source?.textContent);
+    if (/^\d+(?:[.,]\d+)?$/.test(value)) statistics[field] = value;
+  }
+  return Object.keys(statistics).length > 0 ? statistics : undefined;
 }
 
 export type ProgramSelectionResult = "activated" | "not-found" | "stale";
